@@ -1,0 +1,6 @@
+{
+  "name": "rattle_kmac_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}

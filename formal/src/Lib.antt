@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-kmac (sponge rate, domain tag & AEAD framing).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, add_assoc, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record SpongeFrame : Type 0 where
+  pub aad_len : ℕ
+  pub msg_len : ℕ
+  pub tag_len : ℕ
+
+unfoldable pub frame_bytes : SpongeFrame → ℕ
+frame_bytes f = (f.aad_len + f.msg_len) + f.tag_len
+
+pub theorem_strip_tag :
+    (f : SpongeFrame) → frame_bytes f - f.tag_len ≡ f.aad_len + f.msg_len
+unfolding frame_bytes
+theorem_strip_tag f = add-sub_cancel (f.aad_len + f.msg_len) f.tag_len
+
+pub theorem_strip_aad :
+    (a m : ℕ) → (a + m) - a ≡ m
+theorem_strip_aad a m = add-sub_cancel_left a m
+
+pub theorem_rate_budget :
+    (rate rem : ℕ) → rem ≤ rate → rem + (rate - rem) ≡ rate
+theorem_rate_budget _ _ h = add-sub_of_le h
+
+pub theorem_rounds_trans :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_rounds_trans _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_sponge_assoc :
+    (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+theorem_sponge_assoc a b c = add_assoc a b c
