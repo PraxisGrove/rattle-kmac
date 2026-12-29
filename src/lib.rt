@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-kmac`: Pure-Rattle NIST SP 800-185 `cSHAKE128`, `cSHAKE256`, `KMAC128` & `KMAC256`.
+//! `rattle-kmac`: Production-Grade Pure-Rattle NIST SP 800-185 `cSHAKE`, `KMAC`, `KMACXOF` & `TupleHash`.
 //!
 //! Zero external dependencies, zero `unsafe`:
 //! - Self-contained Keccak-f[1600] 24-round sponge permutation
 //! - Exact NIST SP 800-185 `left_encode`, `right_encode`, `encode_string`, and `bytepad`
-//! - Domain-separated `cshake128`/`cshake256` XOFs and `kmac128`/`kmac256` keyed MACs
-//! - Verified against official NIST SP 800-185 `KMAC128` Sample #1 vector.
+//! - Domain-separated `cshake128` / `cshake256` XOFs (with FIPS 202 `SHAKE128/256` fallback when `N = S = ""`)
+//! - `kmac128` / `kmac256`, prefix-consistent `kmacxof128` / `kmacxof256`, constant-time `verify_kmac128` /
+//!   `verify_kmac256`, streaming `Kmac128State`, and unambiguous multi-field `tuplehash128` / `tuplehash256`
+//! - Verified against official NIST SP 800-185 & FIPS 202 test vectors.
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
@@ -32,7 +34,6 @@ const RHO: [u32; 25] = [
 
 fn keccak_f1600(a: &mut [u64; 25]) {
     for &rc in &RC {
-        // Theta
         let mut c = [0u64; 5];
         for x in 0..5 {
             c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
@@ -46,7 +47,6 @@ fn keccak_f1600(a: &mut [u64; 25]) {
                 a[x + 5 * y] ^= d[x];
             }
         }
-        // Rho & Pi
         let mut b = [0u64; 25];
         for y in 0..5 {
             for x in 0..5 {
@@ -56,13 +56,11 @@ fn keccak_f1600(a: &mut [u64; 25]) {
                 b[nx + 5 * ny] = a[idx].rotate_left(RHO[idx]);
             }
         }
-        // Chi
         for y in 0..5 {
             for x in 0..5 {
                 a[x + 5 * y] = b[x + 5 * y] ^ ((!b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]);
             }
         }
-        // Iota
         a[0] ^= rc;
     }
 }
@@ -112,6 +110,17 @@ fn keccak_sponge(rate: usize, domain_sep: u8, input: &[u8], out_len: usize) -> V
         }
     }
     out
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// NIST SP 800-185 §2.3.1 `left_encode(x)`.
@@ -194,6 +203,86 @@ pub fn kmac256(key: &[u8], data: &[u8], out_len: usize, custom: &[u8]) -> Vec<u8
     cshake256(&new_x, out_len, b"KMAC", custom)
 }
 
+/// NIST SP 800-185 §4.3.2 `KMACXOF128(K, X, L, S)` (prefix-consistent arbitrary-length XOF).
+pub fn kmacxof128(key: &[u8], data: &[u8], out_len: usize, custom: &[u8]) -> Vec<u8> {
+    let ek = encode_string(key);
+    let mut new_x = bytepad(&[&ek], 168);
+    new_x.extend_from_slice(data);
+    new_x.extend_from_slice(&right_encode(0));
+    cshake128(&new_x, out_len, b"KMAC", custom)
+}
+
+/// NIST SP 800-185 §4.3.2 `KMACXOF256(K, X, L, S)` (prefix-consistent arbitrary-length XOF).
+pub fn kmacxof256(key: &[u8], data: &[u8], out_len: usize, custom: &[u8]) -> Vec<u8> {
+    let ek = encode_string(key);
+    let mut new_x = bytepad(&[&ek], 136);
+    new_x.extend_from_slice(data);
+    new_x.extend_from_slice(&right_encode(0));
+    cshake256(&new_x, out_len, b"KMAC", custom)
+}
+
+/// Constant-time verification of a `KMAC128` tag.
+pub fn verify_kmac128(key: &[u8], data: &[u8], custom: &[u8], tag: &[u8]) -> bool {
+    let expected = kmac128(key, data, tag.len(), custom);
+    ct_eq(&expected, tag)
+}
+
+/// Constant-time verification of a `KMAC256` tag.
+pub fn verify_kmac256(key: &[u8], data: &[u8], custom: &[u8], tag: &[u8]) -> bool {
+    let expected = kmac256(key, data, tag.len(), custom);
+    ct_eq(&expected, tag)
+}
+
+/// NIST SP 800-185 §5 `TupleHash128(X, L, S)` — unambiguous multi-tuple hashing.
+pub fn tuplehash128(items: &[&[u8]], out_len: usize, custom: &[u8]) -> Vec<u8> {
+    let mut z = Vec::new();
+    for item in items {
+        z.extend_from_slice(&encode_string(item));
+    }
+    z.extend_from_slice(&right_encode((out_len as u64) * 8));
+    cshake128(&z, out_len, b"TupleHash", custom)
+}
+
+/// NIST SP 800-185 §5 `TupleHash256(X, L, S)` — unambiguous multi-tuple hashing.
+pub fn tuplehash256(items: &[&[u8]], out_len: usize, custom: &[u8]) -> Vec<u8> {
+    let mut z = Vec::new();
+    for item in items {
+        z.extend_from_slice(&encode_string(item));
+    }
+    z.extend_from_slice(&right_encode((out_len as u64) * 8));
+    cshake256(&z, out_len, b"TupleHash", custom)
+}
+
+/// Streaming incremental `KMAC128` / `KMACXOF128` accumulator.
+#[derive(Clone, Debug)]
+pub struct Kmac128State {
+    key: Vec<u8>,
+    custom: Vec<u8>,
+    buf: Vec<u8>,
+}
+
+impl Kmac128State {
+    pub fn new(key: &[u8], custom: &[u8]) -> Kmac128State {
+        Kmac128State {
+            key: key.to_vec(),
+            custom: custom.to_vec(),
+            buf: Vec::new(),
+        }
+    }
+
+    pub fn update(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+    }
+
+    pub fn finalize(&self, out_len: usize) -> Vec<u8> {
+        kmac128(&self.key, &self.buf, out_len, &self.custom)
+    }
+
+    pub fn finalize_xof(&self, out_len: usize) -> Vec<u8> {
+        kmacxof128(&self.key, &self.buf, out_len, &self.custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,12 +306,85 @@ mod tests {
 
         let tag = kmac128(&key, &data, 32, b"");
         assert_eq!(tag, expected);
+        assert!(verify_kmac128(&key, &data, b"", &expected));
 
-        // Domain separation via customization string S
         let tag_s = kmac128(&key, &data, 32, b"ModelExchangeReceipt");
         assert_ne!(tag_s, expected);
+        assert!(verify_kmac128(&key, &data, b"ModelExchangeReceipt", &tag_s));
+    }
 
-        let tag256 = kmac256(&key, &data, 64, b"AuditTag");
-        assert_eq!(tag256.len(), 64);
+    #[test]
+    fn nist_encoding_primitives_left_right_string_and_bytepad() {
+        assert_eq!(left_encode(0), vec![0x01, 0x00]);
+        assert_eq!(left_encode(168), vec![0x01, 0xa8]);
+        assert_eq!(left_encode(0x1234), vec![0x02, 0x12, 0x34]);
+        assert_eq!(right_encode(0), vec![0x00, 0x01]);
+        assert_eq!(right_encode(256), vec![0x01, 0x00, 0x02]);
+        assert_eq!(encode_string(b"KMAC"), vec![0x01, 32, b'K', b'M', b'A', b'C']);
+        let bp = bytepad(&[b"abc"], 16);
+        assert_eq!(bp.len(), 16);
+        assert_eq!(&bp[..5], &[0x01, 16, b'a', b'b', b'c']);
+    }
+
+    #[test]
+    fn cshake_empty_n_s_matches_official_fips202_shake128_and_shake256() {
+        let shake128_empty = hex_decode("7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26");
+        let shake256_empty = hex_decode("46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f");
+        assert_eq!(cshake128(b"", 32, b"", b""), shake128_empty);
+        assert_eq!(cshake256(b"", 32, b"", b""), shake256_empty);
+        // Non-empty customization diverges from raw SHAKE
+        assert_ne!(cshake128(b"", 32, b"", b"custom"), shake128_empty);
+    }
+
+    #[test]
+    fn kmacxof_is_prefix_consistent_while_fixed_kmac_binds_output_length() {
+        let key = b"super-secret-kmac-key";
+        let msg = b"streaming-message-payload";
+
+        let x32 = kmacxof128(key, msg, 32, b"xof");
+        let x64 = kmacxof128(key, msg, 64, b"xof");
+        assert_eq!(&x64[..32], &x32[..]);
+
+        let x256_32 = kmacxof256(key, msg, 32, b"xof");
+        let x256_96 = kmacxof256(key, msg, 96, b"xof");
+        assert_eq!(&x256_96[..32], &x256_32[..]);
+
+        // Fixed-length KMAC commits to output bit length L, so 32B != prefix of 64B
+        let m32 = kmac128(key, msg, 32, b"mac");
+        let m64 = kmac128(key, msg, 64, b"mac");
+        assert_ne!(&m64[..32], &m32[..]);
+    }
+
+    #[test]
+    fn tuplehash_eliminates_concatenation_ambiguity() {
+        let h1 = tuplehash128(&[b"ab", b"c"], 32, b"ReceiptTuple");
+        let h2 = tuplehash128(&[b"a", b"bc"], 32, b"ReceiptTuple");
+        let h3 = tuplehash128(&[b"abc"], 32, b"ReceiptTuple");
+        assert_ne!(h1, h2);
+        assert_ne!(h1, h3);
+        assert_ne!(h2, h3);
+
+        let t256_a = tuplehash256(&[b"x", b"y"], 64, b"Audit");
+        let t256_b = tuplehash256(&[b"x", b"y"], 64, b"Other");
+        assert_eq!(t256_a.len(), 64);
+        assert_ne!(t256_a, t256_b);
+    }
+
+    #[test]
+    fn streaming_state_and_constant_time_verify_reject_tampering() {
+        let key = b"audit-key-256-bit-material-00001";
+        let mut st = Kmac128State::new(key, b"stream");
+        st.update(b"part-one:");
+        st.update(b"part-two");
+        let tag = st.finalize(32);
+        assert_eq!(tag, kmac128(key, b"part-one:part-two", 32, b"stream"));
+        assert_eq!(st.finalize_xof(48), kmacxof128(key, b"part-one:part-two", 48, b"stream"));
+
+        let tag256 = kmac256(key, b"payload", 32, b"v2");
+        assert!(verify_kmac256(key, b"payload", b"v2", &tag256));
+        let mut bad = tag256.clone();
+        bad[31] ^= 0x01;
+        assert!(!verify_kmac256(key, b"payload", b"v2", &bad));
+        assert!(!verify_kmac256(key, b"payload", b"v2", &tag256[..16]));
     }
 }
